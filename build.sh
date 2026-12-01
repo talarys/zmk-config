@@ -27,8 +27,64 @@ set -euo pipefail
 # Configuration
 RUNTIME="${RUNTIME:-docker}" # Could be docker or podman
 IMG="${ZMK_IMAGE:-docker.io/zmkfirmware/zmk-build-arm:4.1-branch}"
-ENV="-e CMAKE_PREFIX_PATH=/zmk/zephyr:${CMAKE_PREFIX_PATH:-}"
-COMMAND="$RUNTIME run --rm --workdir /zmk -v $(pwd):/zmk -v /tmp:/temp $ENV $IMG"
+# Force Git-over-HTTP/1.1 inside the build container.
+# Some networks/proxies in front of github.com break the HTTP/2 git transport,
+# which shows up as intermittent "could not read Username for 'https://github.com'"
+# errors during `west update`. Those failures abort the update half-way and leave
+# west module directories (e.g. modules/hal/nordic) as empty placeholders, which
+# later makes CMake bail out with "Unmet or cyclic dependencies in modules".
+GIT_TRANSPORT_ENV=(
+  -e GIT_CONFIG_COUNT=1
+  -e GIT_CONFIG_KEY_0=http.version
+  -e GIT_CONFIG_VALUE_0=HTTP/1.1
+)
+CONTAINER_ENV=(
+  -e "CMAKE_PREFIX_PATH=/zmk/zephyr:${CMAKE_PREFIX_PATH:-}"
+  "${GIT_TRANSPORT_ENV[@]}"
+)
+# Run the build container as the invoking user so build artifacts, west modules and
+# the west workspace stay editable/removable from the host (no root-owned files).
+CONTAINER_USER=()
+if [ "${RUN_AS_ROOT:-false}" != "true" ]; then
+  CONTAINER_USER=(--user "$(id -u):$(id -g)" -e HOME=/tmp)
+fi
+COMMAND=(
+  "$RUNTIME" run --rm --workdir /zmk
+  "${CONTAINER_USER[@]}"
+  -v "$(pwd):/zmk"
+  -v /tmp:/temp
+  "${CONTAINER_ENV[@]}"
+  "$IMG"
+)
+
+# Run a command inside the build container.
+run_in_container() {
+  "${COMMAND[@]}" "$@"
+}
+
+# Run a network-dependent command inside the build container, retrying transient
+# failures (git fetch errors from `west update` are the most common flake here).
+run_with_retry() {
+  local attempts="${WEST_RETRIES:-3}"
+  local delay="${WEST_RETRY_DELAY:-5}"
+  local attempt=1
+
+  while :; do
+    if run_in_container "$@"; then
+      return 0
+    fi
+
+    if [ "$attempt" -ge "$attempts" ]; then
+      log_error "Command failed after ${attempts} attempt(s): $*"
+      return 1
+    fi
+
+    log_warning "Command failed (attempt ${attempt}/${attempts}): $*"
+    log_info "Retrying in ${delay}s..."
+    sleep "$delay"
+    attempt=$((attempt + 1))
+  done
+}
 BUILD_CONFIG="${BUILD_CONFIG:-build.yaml}"
 INCREMENTAL="${INCREMENTAL:-false}" # Set to true to skip -p (pristine) flag for faster incremental builds
 
@@ -217,9 +273,14 @@ build_target() {
       fi
 
       # Execute build
-      $COMMAND west build "${build_args[@]}" -- "${cmake_args_array[@]}"
+      if ! run_in_container west build "${build_args[@]}" -- "${cmake_args_array[@]}"; then
+        log_error "✗ ${artifact_name} build failed (west build exited non-zero)"
+        return 1
+      fi
 
-      check_build_artifact "./build/${artifact_name}/zephyr/zmk.uf2" "${artifact_name} build"
+      if ! check_build_artifact "./build/${artifact_name}/zephyr/zmk.uf2" "${artifact_name} build"; then
+        return 1
+      fi
 
       local end_time
       end_time=$(date +%s)
@@ -244,15 +305,15 @@ fi
 # Initialize the repo
 init() {
   log_info "Initializing repository..."
-  $COMMAND west init -l config
-  $COMMAND west update
+  run_with_retry west init -l config
+  run_with_retry west update
   log_info "Initialization complete."
 }
 
 # Update the repo
 update() {
   log_info "Updating repository..."
-  $COMMAND west update
+  run_with_retry west update
   log_info "Update complete."
 }
 
@@ -355,6 +416,21 @@ list_targets() {
   done < <(parse_build_config)
 }
 
+# Remove a path from the host, falling back to the container's root user when the
+# files were created earlier by a root-run container and cannot be deleted here.
+remove_path() {
+  local path="$1"
+
+  [ -e "$path" ] || return 0
+
+  if rm -rf "$path" 2>/dev/null; then
+    return 0
+  fi
+
+  log_warning "Removing ${path} as root inside the container (root-owned files)"
+  "$RUNTIME" run --rm -v "$(pwd):/zmk" -w /zmk "$IMG" rm -rf "/zmk/${path#./}"
+}
+
 # Clean build artifacts
 clean() {
   local target="${1:-}"
@@ -363,7 +439,7 @@ clean() {
     # Clean specific target
     if [ -d "./build/${target}" ]; then
       log_info "Cleaning build directory for ${target}..."
-      rm -rf "./build/${target}"
+      remove_path "./build/${target}"
       log_success "Cleaned ./build/${target}"
     else
       log_warning "Build directory ./build/${target} does not exist"
@@ -372,7 +448,7 @@ clean() {
     # Clean all
     if [ -d "./build" ]; then
       log_info "Cleaning all build directories..."
-      rm -rf ./build
+      remove_path "./build"
       log_success "Cleaned ./build directory"
     else
       log_warning "Build directory does not exist"
@@ -392,20 +468,20 @@ clean_all() {
   fi
 
   log_info "Cleaning build directory..."
-  [ -d "./build" ] && rm -rf ./build
+  remove_path "./build"
 
   log_info "Cleaning west-managed projects from config/west.yml..."
   while IFS= read -r project_name; do
     if [ -d "./${project_name}" ]; then
       log_info "Removing ${project_name}/"
-      rm -rf "./${project_name}"
+      remove_path "./${project_name}"
     fi
   done < <(parse_west_projects)
 
   # Also clean common west directories
-  [ -d "./modules" ] && rm -rf ./modules && log_info "Removed modules/"
-  [ -d "./tools" ] && rm -rf ./tools && log_info "Removed tools/"
-  [ -d "./.west" ] && rm -rf ./.west && log_info "Removed .west/"
+  [ -d "./modules" ] && remove_path "./modules" && log_info "Removed modules/"
+  [ -d "./tools" ] && remove_path "./tools" && log_info "Removed tools/"
+  [ -d "./.west" ] && remove_path "./.west" && log_info "Removed .west/"
 
   log_success "All dependencies and build artifacts cleaned"
   log_info "Run './build_local.sh init' to reinitialize"
@@ -497,10 +573,13 @@ Commands:
 
 Environment Variables:
   KEYBOARD        Name of the keyboard being built (default: extracted from directory name)
-  RUNTIME         Container runtime (default: podman, can be docker)
+  RUNTIME         Container runtime (default: docker, can be podman)
   ZMK_IMAGE       ZMK build image (default: docker.io/zmkfirmware/zmk-build-arm:4.1-branch)
   BUILD_CONFIG    Build configuration file (default: build.yaml)
   INCREMENTAL     Skip pristine builds for faster rebuilds (default: false)
+  RUN_AS_ROOT     Run the build container as root instead of the invoking user (default: false)
+  WEST_RETRIES    Attempts for network commands (west init/update) before failing (default: 3)
+  WEST_RETRY_DELAY  Seconds between network retries (default: 5)
 
 Examples:
   $0 list                                       # List all available targets
