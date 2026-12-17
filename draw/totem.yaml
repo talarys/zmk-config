@@ -119,9 +119,9 @@ layers:
   - {t: ▽, type: trans}
   Nav:
   - '&swapper'
-  - PREV
+  - Ctl+Gui+LEFT ARROW
   - PLAY PAUSE
-  - NEXT
+  - Ctl+Gui+RIGHT ARROW
   - VOL UP
   - HOME
   - PG DN
