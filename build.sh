@@ -87,6 +87,8 @@ run_with_retry() {
 }
 BUILD_CONFIG="${BUILD_CONFIG:-build.yaml}"
 INCREMENTAL="${INCREMENTAL:-false}" # Set to true to skip -p (pristine) flag for faster incremental builds
+ARTIFACTS_DIR="${ARTIFACTS_DIR:-./artifacts}" # Where built .uf2 files are copied to
+AUTO_COPY="${AUTO_COPY:-true}" # Copy built .uf2 files into ARTIFACTS_DIR after a build
 
 log_info() {
   echo -e "\033[1;34m[INFO]\033[0m $1"
@@ -230,6 +232,7 @@ check_image() {
 # Build a specific firmware target from YAML config
 build_target() {
   local target_name="$1"
+  local batch_build="${2:-false}"
   check_init
   check_image
 
@@ -280,6 +283,10 @@ build_target() {
 
       if ! check_build_artifact "./build/${artifact_name}/zephyr/zmk.uf2" "${artifact_name} build"; then
         return 1
+      fi
+
+      if [ "$AUTO_COPY" = "true" ] && [ "$batch_build" != "true" ]; then
+        copy_artifacts "$ARTIFACTS_DIR" "$artifact_name"
       fi
 
       local end_time
@@ -379,10 +386,15 @@ build() {
   local failed=0
   local start_time
   start_time=$(date +%s)
+  local built=()
 
   # Build all targets from YAML config
   while IFS='|' read -r board shield snippet cmake_args artifact_name; do
-    build_target "$artifact_name" || failed=$((failed + 1))
+    if build_target "$artifact_name" true; then
+      built+=("$artifact_name")
+    else
+      failed=$((failed + 1))
+    fi
   done < <(parse_build_config)
 
   local end_time
@@ -391,10 +403,16 @@ build() {
 
   echo ""
   if [ $failed -eq 0 ]; then
+    if [ "$AUTO_COPY" = "true" ] && [ ${#built[@]} -gt 0 ]; then
+      copy_artifacts "$ARTIFACTS_DIR" "${built[@]}"
+    fi
     log_info "========================================"
     log_success "All builds completed successfully in ${duration}s!"
     log_info "========================================"
   else
+    if [ "$AUTO_COPY" = "true" ] && [ ${#built[@]} -gt 0 ]; then
+      copy_artifacts "$ARTIFACTS_DIR" "${built[@]}"
+    fi
     log_error "========================================"
     log_error "Build completed with $failed failure(s) in ${duration}s"
     log_error "========================================"
@@ -524,12 +542,26 @@ EOF
 
 # Copy build artifacts to a defined directory
 copy_artifacts() {
-  DEST="${1:-./artifacts}"
+  DEST="${1:-${ARTIFACTS_DIR:-./artifacts}}"
+  shift || true
+  local only_targets=("$@")
   mkdir -p "$DEST"
   local copied=0
 
-  # Copy all artifacts from YAML config
+  # Copy all artifacts from YAML config (or only the requested targets)
   while IFS='|' read -r board shield snippet cmake_args artifact_name; do
+    if [ ${#only_targets[@]} -gt 0 ]; then
+      local wanted=0
+      local t
+      for t in "${only_targets[@]}"; do
+        if [ "$t" = "$artifact_name" ]; then
+          wanted=1
+          break
+        fi
+      done
+      [ $wanted -eq 1 ] || continue
+    fi
+
     # Board specs can contain a variant separator (e.g. xiao_ble//zmk), which is
     # valid in a build path but not in a file name. Mirror ZMK CI: '/' -> '_'.
     local out_name="${artifact_name//\//_}"
@@ -565,6 +597,7 @@ Commands:
   update           Update the repository (west update)
   list             List all available build targets from build.yaml
   build [name]     Build all firmware or specific target by name
+                   (built .uf2 files are copied to ARTIFACTS_DIR)
   clean [target]   Clean build directory (all or specific target)
   clean_all        Clean all west dependencies and build artifacts
   gitignore        Generate/update .gitignore from config/west.yml
@@ -577,6 +610,8 @@ Environment Variables:
   ZMK_IMAGE       ZMK build image (default: docker.io/zmkfirmware/zmk-build-arm:4.1-branch)
   BUILD_CONFIG    Build configuration file (default: build.yaml)
   INCREMENTAL     Skip pristine builds for faster rebuilds (default: false)
+  AUTO_COPY       Copy built .uf2 files to ARTIFACTS_DIR after building (default: true)
+  ARTIFACTS_DIR   Output directory for .uf2 files (default: ./artifacts)
   RUN_AS_ROOT     Run the build container as root instead of the invoking user (default: false)
   WEST_RETRIES    Attempts for network commands (west init/update) before failing (default: 3)
   WEST_RETRY_DELAY  Seconds between network retries (default: 5)
