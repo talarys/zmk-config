@@ -6,4 +6,4 @@ zephyr/
 zmk/
 zmk-tri-state/
 artifacts/
-result*
+/firmware

@@ -11,8 +11,8 @@
   outputs = { self, nixpkgs, zmk-nix }: let
     forAllSystems = nixpkgs.lib.genAttrs (nixpkgs.lib.attrNames zmk-nix.packages);
   in {
-    packages = forAllSystems (system: rec {
-      default = firmware;
+    packages = forAllSystems (system: let pkgs = nixpkgs.legacyPackages.${system}; in rec {
+      default = all;
 
       # Dongle (central, with ZMK Studio) + left and right halves
       firmware = zmk-nix.legacyPackages.${system}.buildSplitKeyboard {
@@ -43,6 +43,24 @@
         shield = "settings_reset";
         westDeps = firmware.westDeps;
         zephyrDepsHash = "";
+      };
+
+      # All images in one folder: dongle, left, right and settings reset
+      all = pkgs.runCommand "totem-all" {} ''
+        mkdir $out
+        cp ${firmware}/*.uf2 $out/
+        cp ${settings_reset}/zmk.uf2 $out/zmk_settings_reset.uf2
+      '';
+
+      # `nix run .#export` copies all images as real files into ./firmware
+      export = pkgs.writeShellApplication {
+        name = "export-firmware";
+        text = ''
+          rm -rf firmware settings_reset
+          mkdir firmware
+          cp --no-preserve=mode ${all}/*.uf2 firmware/
+          ls firmware
+        '';
       };
 
       flash = zmk-nix.packages.${system}.flash.override { inherit firmware; };
